@@ -48,7 +48,7 @@ jobs:
           python scrape_in_container.py
         env:
           CHUNK_ID: ${{ matrix.chunk }}
-          QUERIES: 'restoran,kafe,kedai kopi,bakery,cuci motor,cuci mobil,kos,kost,photobooth'
+          QUERIES: 'cafe boardgame,board game cafe,game cafe,restoran,warung makan,rumah makan,kedai makan,nasi goreng,mie ayam,bakso,sate,ayam goreng,coffee shop,kedai kopi,kopi,cafe meeting,co working cafe,ruang meeting cafe,bakery,toko roti,roti,kue,pastry,cake shop,roti manis,cuci motor,cuci mobil,car wash,motor wash,bengkel cuci,detailing,kos,kost,kost putri,kost putra,boarding house,rumah kos,kamar kos,photobooth,photo booth,studio foto,foto studio,print photo,cetak foto'
           HEADLESS: 'true'
           CHUNK_FILE: config/full_scrape_plan_2day_chunk_${{ matrix.chunk }}.json
           MASTER_PLAN_FILE: config/full_scrape_plan_2day.json
