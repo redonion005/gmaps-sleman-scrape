@@ -13,13 +13,15 @@ import random
 
 from playwright.async_api import async_playwright
 
-# Paths (from environment variables, with defaults for local testing)
-CHUNK_FILE = os.environ.get('CHUNK_FILE', f"config/full_scrape_plan_2day_chunk_{os.environ.get('CHUNK_ID', '0')}.json")
-RESULTS_FILE = os.environ.get('RESULTS_FILE', "data/overnight/results/full_scrape_results.jsonl")
-MASTER_PLAN_FILE = os.environ.get('MASTER_PLAN_FILE', "config/full_scrape_plan_2day.json")
+# Paths (from environment variables - REQUIRED, no defaults for production)
+CHUNK_FILE = os.environ.get('CHUNK_FILE')
+RESULTS_FILE = os.environ.get('RESULTS_FILE')
+MASTER_PLAN_FILE = os.environ.get('MASTER_PLAN_FILE')
 
-# Broad search to capture ALL venue types at location
-QUERIES = os.environ.get('QUERIES', 'tempat,wisata,bisnis,layanan,belanja,hiburan,makanan,minuman,olahraga,keagamaan,pendidikan,kesehatan,transportasi,akomodasi').split(',')
+# QUERIES from environment (REQUIRED)
+QUERIES = os.environ.get('QUERIES', '').split(',')
+if not QUERIES or QUERIES == ['']:
+    raise ValueError("QUERIES environment variable is required")
 
 EXTRACT_JS = r"""
 (() => {
@@ -48,31 +50,37 @@ EXTRACT_JS = r"""
         
         // Extract categoryName (venue type) - Google Maps shows it near the name
         let categoryName = '';
-        // Try multiple selectors for category
-        const categorySelectors = [
-            '.W4Efsd',           // Common category class
-            '[data-value="Category"]',
-            '.fontBodyMedium',
-            'span[jsan*="Category"]',
-            '.skqShb'
+        // Strategy 1: Look for category in article text content using known patterns
+        const categoryPatterns = [
+            // English categories
+            /^(Restaurant|Cafe|Coffee Shop|Bakery|Hotel|Hostel|Guest House|Bar|Pub|Club|Spa|Salon|Barbershop|Massage|Nail Salon|Gym|Fitness Center|Pharmacy|Clinic|Hospital|Dentist|Optician|Veterinarian|Electronics Store|Mobile Phone Shop|Computer Store|Laundry|Dry Cleaning|Print Shop|Photobooth|Photo Studio|Tourist Attraction|Travel Agency|Supermarket|Minimarket|Convenience Store|Market|Mall|Shopping Center|Department Store|Office|Coworking Space|Course|Tutoring|Wedding Planner|Catering)\s*[·•]/i,
+            // Indonesian categories
+            /^(Restoran|Warung Makan|Rumah Makan|Kedai Makan|Cafe|Kedai Kopi|Bakery|Toko Roti|Hotel|Kost|Kontrakan|Penginapan|Homestay|Guest House|Butik|Distro|Sepatu|Tas|Jahit|Konveksi|Salon|Spa|Barbershop|Massage|Nail Art|Perawatan Wajah|Bengkel|Cuci Mobil|Cuci Motor|Ban|Apotek|Klinik|Dokter|Rumah Sakit|Optik|Dokter Gigi|Veteriner|Elektronik|Handphone|Servis HP|Komputer|Pulsa|Laundry|Percetakan|Fotokopi|Photobooth|Studio Foto|Cetak Foto|Wisata|Travel|Gym|Fitness|Kolam Renang|Bioskop|Karaoke|Taman Bermain|Minimarket|Supermarket|Pasar|Mall|Toko Kelontong|Toko Bunga|Pet Shop|Kursus|Les|Bimbel|Coworking|Kantor|Virtual Office|Wedding|Catering)\s*[·•]/i,
         ];
-        for (const sel of categorySelectors) {
-            const el = article.querySelector(sel);
-            if (el && el.textContent) {
-                categoryName = el.textContent.trim();
+        
+        for (const pattern of categoryPatterns) {
+            const match = text.match(pattern);
+            if (match) {
+                categoryName = match[1];
                 break;
             }
         }
-        // Fallback: look for text patterns in article
+        
+        // Strategy 2: Try DOM selectors if pattern matching fails
         if (!categoryName) {
-            const categoryPatterns = [
-                /^([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)\s*[·•]\s*\d/,  // "Restaurant · 4.5"
-                /^([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)\s*[·•]/,         // "Cafe ·"
+            const categorySelectors = [
+                '.W4Efsd',
+                '[data-value="Category"]',
+                '.fontBodyMedium',
+                'span[jsan*="Category"]',
+                '.skqShb',
+                '.DkEaL',
+                '.Io6YTe',
             ];
-            for (const pattern of categoryPatterns) {
-                const match = text.match(pattern);
-                if (match) {
-                    categoryName = match[1];
+            for (const sel of categorySelectors) {
+                const el = article.querySelector(sel);
+                if (el && el.textContent) {
+                    categoryName = el.textContent.trim();
                     break;
                 }
             }
@@ -92,16 +100,21 @@ async def scrape_point(page, pt: dict) -> list:
         search_url = f"https://www.google.com/maps/search/{query}/@{pt['lat']},{pt['lng']},16z"
         
         # Retry logic for page load
+        success = False
         for attempt in range(3):
             try:
                 await page.goto(search_url, wait_until='domcontentloaded', timeout=60000)
                 await page.wait_for_timeout(3000)
+                success = True
                 break
             except Exception as e:
                 if attempt == 2:
                     print(f"    {query}: FAILED after 3 attempts - {e}")
-                    continue
-                await asyncio.sleep(2 ** attempt)
+                else:
+                    await asyncio.sleep(2 ** attempt)
+        
+        if not success:
+            continue
 
         # Single scroll for speed (1 scroll = ~6 venues)
         await page.evaluate("window.scrollBy(0, 3000)")
@@ -142,6 +155,7 @@ async def main():
     with open(CHUNK_FILE) as f:
         chunk = json.load(f)
 
+    # Master plan is read-only during parallel runs (race condition prevention)
     with open(MASTER_PLAN_FILE) as f:
         master_plan = json.load(f)
 
@@ -217,17 +231,8 @@ async def main():
                 for v in venues:
                     f.write(json.dumps(v, ensure_ascii=False) + '\n')
 
-            # Update master plan
-            key = (pt['corridor_id'], pt['point_id'])
-            if key in master_lookup:
-                idx = master_lookup[key]
-                master_plan[idx]['status'] = 'done'
-                master_plan[idx]['queries_done'] = len(QUERIES)
-                master_plan[idx]['venues_found'] = len(venues)
-
-            if completed % 5 == 0:
-                with open(MASTER_PLAN_FILE, 'w') as f:
-                    json.dump(master_plan, f, indent=2)
+            # NOTE: Master plan updates disabled during parallel runs to avoid race conditions
+            # Will be updated in merge step
 
             pt['status'] = 'done'
             pt['queries_done'] = len(QUERIES)
@@ -245,10 +250,6 @@ async def main():
 
         await context.close()
         await browser.close()
-
-    # Final save
-    with open(MASTER_PLAN_FILE, 'w') as f:
-        json.dump(master_plan, f, indent=2)
 
     elapsed = time.time() - start_time
     print(f"=== CHUNK {chunk_id} COMPLETE: {completed} points in {elapsed:.0f}s ===")
