@@ -1,0 +1,135 @@
+name: Scrape All B2C Sleman
+
+on:
+  workflow_dispatch:
+    inputs:
+      parallel_jobs:
+        description: 'Number of parallel jobs (max 8)'
+        required: true
+        default: '8'
+        type: choice
+        options: ['2', '4', '6', '8']
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  scrape:
+    name: Scrape Chunk ${{ matrix.chunk }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install system dependencies
+        run: |
+          pip install --no-cache-dir playwright pandas pydantic
+          playwright install-deps chromium
+          playwright install chromium
+
+      - name: Run scraper
+        run: |
+          python scrape_in_container.py
+        env:
+          CHUNK_ID: ${{ matrix.chunk }}
+          QUERIES: 'restoran,warung makan,cafe,kedai kopi,bakery,toko roti,hotel,kost,kontrakan,penginapan,baju,sepatu,tas,jahit,salon,spa,barbershop,massage,nail,bengkel,cuci mobil,cuci motor,ban,apotek,klinik,dokter,optik,elektronik,handphone,servis hp,laundry,percetakan,photobooth,wisata,gym,kolam renang,minimarket,supermarket,pasar,kursus,coworking,kantor,wedding'
+          HEADLESS: 'true'
+          CHUNK_FILE: config/full_scrape_plan_8chunk_${{ matrix.chunk }}.json
+          MASTER_PLAN_FILE: config/full_scrape_plan_2day.json
+          RESULTS_FILE: data/overnight/results/b2c_results.jsonl
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: b2c-results-chunk-${{ matrix.chunk }}
+          path: |
+            data/overnight/results/b2c_results.jsonl
+          retention-days: 7
+
+  merge:
+    name: Merge & Deduplicate
+    needs: scrape
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Merge and deduplicate
+        run: |
+          python3 << 'EOF'
+          import pandas as pd
+          import json
+          import glob
+
+          all_files = glob.glob('artifacts/**/b2c_results.jsonl', recursive=True)
+          dfs = []
+          for f in all_files:
+              df = pd.read_json(f, lines=True)
+              dfs.append(df)
+
+          if dfs:
+              combined = pd.concat(dfs, ignore_index=True)
+              print(f"Combined: {len(combined)} rows")
+
+              combined['completeness'] = combined[['venue_url','place_id','cid','rating','name']].notna().sum(axis=1)
+              deduped = combined.sort_values('completeness', ascending=False).drop_duplicates('place_id', keep='first')
+              print(f"After dedup: {len(deduped)} unique venues")
+
+              deduped.to_csv('competitive_map_master_b2c.csv', index=False)
+              print("Saved: competitive_map_master_b2c.csv")
+
+              print(f"Corridors: {deduped['corridor_id'].nunique()}")
+              for col in ['venue_url','place_id','cid','rating','name', 'categoryName']:
+                  if col in deduped.columns:
+                      print(f"  {col}: {deduped[col].notna().mean()*100:.1f}%")
+
+              # By query breakdown
+              if 'query' in deduped.columns:
+                  print("\n=== By Search Query ===")
+                  print(deduped['query'].value_counts().head(20))
+          else:
+              print("No results found")
+        shell: bash
+
+      - name: Upload master CSV
+        uses: actions/upload-artifact@v4
+        with:
+          name: competitive-map-master-b2c
+          path: competitive_map_master_b2c.csv
+          retention-days: 30
+
+      - name: Summary
+        run: |
+          echo "## B2C Scrape Complete" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Metric | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|--------|-------|" >> $GITHUB_STEP_SUMMARY
+          python3 << 'EOF'
+          import pandas as pd
+          try:
+              df = pd.read_csv('competitive_map_master_b2c.csv')
+              print(f"| Unique Venues | {len(df)} |")
+              print(f"| Corridors Covered | {df['corridor_id'].nunique()} |")
+              print(f"| Venue URL Coverage | {df['venue_url'].notna().mean()*100:.1f}% |")
+              print(f"| Place ID Coverage | {df['place_id'].notna().mean()*100:.1f}% |")
+              print(f"| CID Coverage | {df['cid'].notna().mean()*100:.1f}% |")
+              if 'categoryName' in df.columns:
+                  print(f"| CategoryName Coverage | {df['categoryName'].notna().mean()*100:.1f}% |")
+          except:
+              print("| Status | Missing inputs |")
+          EOF
+          >> $GITHUB_STEP_SUMMARY
