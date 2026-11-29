@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import time
+import random
 
 from playwright.async_api import async_playwright
 
@@ -44,10 +45,43 @@ EXTRACT_JS = r"""
         const text = article.textContent || '';
         const ratingMatch = text.match(/(\d+[,.]\d)/);
         const rating = ratingMatch ? ratingMatch[1].replace(',', '.') : '';
-        results.push({name, venue_url: href, place_id, cid, rating: rating ? parseFloat(rating) : null, rating_raw: ratingMatch ? ratingMatch[1] : '', lat, lng});
+        
+        // Extract categoryName (venue type) - Google Maps shows it near the name
+        let categoryName = '';
+        // Try multiple selectors for category
+        const categorySelectors = [
+            '.W4Efsd',           // Common category class
+            '[data-value="Category"]',
+            '.fontBodyMedium',
+            'span[jsan*="Category"]',
+            '.skqShb'
+        ];
+        for (const sel of categorySelectors) {
+            const el = article.querySelector(sel);
+            if (el && el.textContent) {
+                categoryName = el.textContent.trim();
+                break;
+            }
+        }
+        // Fallback: look for text patterns in article
+        if (!categoryName) {
+            const categoryPatterns = [
+                /^([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)\s*[·•]\s*\d/,  // "Restaurant · 4.5"
+                /^([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)\s*[·•]/,         // "Cafe ·"
+            ];
+            for (const pattern of categoryPatterns) {
+                const match = text.match(pattern);
+                if (match) {
+                    categoryName = match[1];
+                    break;
+                }
+            }
+        }
+
+        results.push({name, venue_url: href, place_id, cid, rating: rating ? parseFloat(rating) : null, rating_raw: ratingMatch ? ratingMatch[1] : '', lat, lng, categoryName});
     }
     return JSON.stringify(results);
-})()
+})
 """
 
 async def scrape_point(page, pt: dict) -> list:
@@ -56,13 +90,22 @@ async def scrape_point(page, pt: dict) -> list:
 
     for query in QUERIES:
         search_url = f"https://www.google.com/maps/search/{query}/@{pt['lat']},{pt['lng']},16z"
-        await page.goto(search_url, wait_until='domcontentloaded', timeout=60000)
-        await page.wait_for_timeout(3000)
+        
+        # Retry logic for page load
+        for attempt in range(3):
+            try:
+                await page.goto(search_url, wait_until='domcontentloaded', timeout=60000)
+                await page.wait_for_timeout(3000)
+                break
+            except Exception as e:
+                if attempt == 2:
+                    print(f"    {query}: FAILED after 3 attempts - {e}")
+                    continue
+                await asyncio.sleep(2 ** attempt)
 
-        # Multiple scrolls for broader coverage
-        for _ in range(3):
-            await page.evaluate("window.scrollBy(0, 3000)")
-            await page.wait_for_timeout(2000)
+        # Single scroll for speed (1 scroll = ~6 venues)
+        await page.evaluate("window.scrollBy(0, 3000)")
+        await page.wait_for_timeout(2000)
 
         result = await page.evaluate(EXTRACT_JS)
         venues = json.loads(result) if result else []
@@ -85,7 +128,9 @@ async def scrape_point(page, pt: dict) -> list:
             point_results.append(v)
 
         print(f"    {query}: {len(venues)} venues (unique: {len(point_results)})")
-        await page.wait_for_timeout(500)
+        
+        # Rate limiting between queries: 2-5 seconds
+        await asyncio.sleep(random.uniform(2, 5))
 
     return point_results
 
@@ -119,29 +164,35 @@ async def main():
                 '--disable-site-isolation-trials',
             ]
         )
-        
-        # Anti-detection: realistic context
-        context = await browser.new_context(
-            viewport={'width': 1920, 'height': 1080},
-            user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-            locale='id-ID',
-            timezone_id='Asia/Jakarta',
-            geolocation={'latitude': -7.8, 'longitude': 110.4},  # Yogyakarta
-            permissions=['geolocation'],
-        )
-        
-        # Hide webdriver flag
-        await context.add_init_script("""
-            Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-            window.chrome = {runtime: {}};
-            Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
-            Object.defineProperty(navigator, 'languages', {get: () => ['id-ID', 'id', 'en-US', 'en']});
-        """)
-        
-        page = await context.new_page()
 
         completed = 0
         start_time = time.time()
+        context = None
+        page = None
+
+        async def get_page():
+            nonlocal context, page
+            if context:
+                await context.close()
+            context = await browser.new_context(
+                viewport={'width': 1920, 'height': 1080},
+                user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                locale='id-ID',
+                timezone_id='Asia/Jakarta',
+                geolocation={'latitude': -7.8, 'longitude': 110.4},
+                permissions=['geolocation'],
+            )
+            await context.add_init_script("""
+                Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+                window.chrome = {runtime: {}};
+                Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+                Object.defineProperty(navigator, 'languages', {get: () => ['id-ID', 'id', 'en-US', 'en']});
+            """)
+            page = await context.new_page()
+            return page
+
+        # Initial page
+        await get_page()
 
         for pt in chunk:
             if pt['status'] == 'done':
@@ -150,7 +201,16 @@ async def main():
 
             print(f"  [{completed+1}/{len(chunk)}] {pt['point_id']} - {pt['corridor_id']}")
 
-            venues = await scrape_point(page, pt)
+            # Rotate context every 10 points to avoid detection
+            if completed > 0 and completed % 10 == 0:
+                print(f"    Rotating browser context...")
+                await get_page()
+
+            try:
+                venues = await scrape_point(page, pt)
+            except Exception as e:
+                print(f"    ERROR scraping point: {e}")
+                venues = []
 
             # Append results (atomic append)
             with open(RESULTS_FILE, 'a', encoding='utf-8') as f:
@@ -174,8 +234,8 @@ async def main():
             pt['venues_found'] = len(venues)
             completed += 1
 
-            # Random human-like delay between points
-            await page.wait_for_timeout(2000 + (hash(str(pt['point_id'])) % 3000))
+            # Random human-like delay between points: 3-8 seconds
+            await asyncio.sleep(random.uniform(3, 8))
 
             if completed % 20 == 0:
                 elapsed = time.time() - start_time
